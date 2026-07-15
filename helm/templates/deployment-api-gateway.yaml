@@ -11,7 +11,10 @@
 {{- $name := $component.name -}}
 {{- $port := $values.service.port | default (ternary 3000 3000 (eq $name "api-gateway")) -}}
 {{- $hasEnv := and $values.env (gt (len $values.env) 0) -}}
-{{- $hasSecret := and $values.secretEnv (gt (len $values.secretEnv) 0) -}}
+{{- $hasSecret := or $values.existingSecret (and $values.secretEnv (gt (len $values.secretEnv) 0)) -}}
+{{- $probes := $values.probes | default dict -}}
+{{- $probesEnabled := ne ($probes.enabled | default true) false -}}
+{{- $healthPath := $probes.path | default "/health" -}}
 {{- $localDb := $values.localDb -}}
 {{- $localDbEnabled := and $localDb $localDb.enabled -}}
 {{- $localDbVolumeName := "" -}}
@@ -45,8 +48,40 @@ spec:
         - name: {{ $name }}
           image: {{ $values.image }}
           imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- if $values.securityContext }}
+            {{- toYaml $values.securityContext | nindent 12 }}
+            {{- else }}
+            {{- include "nestjs-microservices.defaultContainerSecurityContext" $root | nindent 12 }}
+            {{- end }}
           ports:
             - containerPort: {{ $port | default 3000 }}
+          {{- if $probesEnabled }}
+          livenessProbe:
+            {{- if $probes.livenessProbe }}
+            {{- toYaml $probes.livenessProbe | nindent 12 }}
+            {{- else }}
+            httpGet:
+              path: {{ $healthPath }}
+              port: {{ $port | default 3000 }}
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+            {{- end }}
+          readinessProbe:
+            {{- if $probes.readinessProbe }}
+            {{- toYaml $probes.readinessProbe | nindent 12 }}
+            {{- else }}
+            httpGet:
+              path: {{ $healthPath }}
+              port: {{ $port | default 3000 }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+            {{- end }}
+          {{- end }}
           {{- if or $hasEnv $hasSecret }}
           envFrom:
             {{- if $hasEnv }}
@@ -55,7 +90,7 @@ spec:
             {{- end }}
             {{- if $hasSecret }}
             - secretRef:
-                name: {{ include "nestjs-microservices.secretName" (dict "root" $root "name" $name) }}
+                name: {{ include "nestjs-microservices.effectiveSecretName" (dict "root" $root "name" $name "values" $values) }}
             {{- end }}
           {{- end }}
           {{- if $values.resources }}
@@ -85,6 +120,18 @@ spec:
           {{- else if $localDb.port }}
           ports:
             - containerPort: {{ $localDb.port }}
+          {{- end }}
+          {{- with $localDb.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $localDb.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $localDb.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
           {{- end }}
           {{- if or $localDb.env $localDb.secretEnv }}
           env:

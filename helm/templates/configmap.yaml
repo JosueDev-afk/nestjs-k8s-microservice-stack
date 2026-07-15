@@ -20,7 +20,7 @@ metadata:
     {{- include "nestjs-microservices.componentLabels" (dict "root" $root "component" .name) | nindent 4 }}
 data:
   {{- range $key, $value := $env }}
-  {{ $key }}: {{ $value | quote }}
+  {{ $key }}: {{ tpl ($value | toString) $root | quote }}
   {{- end }}
 {{- end }}
 {{- end }}

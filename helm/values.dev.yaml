@@ -1,3 +1,8 @@
+# ============================================================================
+# VALORES SOLO PARA DESARROLLO LOCAL (kind). Las credenciales de este archivo
+# son dummies deliberados y NUNCA deben usarse fuera de un clúster local.
+# ============================================================================
+
 global:
   imagePullSecrets: []
   nodeSelector: {}
@@ -11,9 +16,9 @@ apiGateway:
     type: ClusterIP
     port: 3000
   env:
-    USER_SERVICE_URL: http://user-service:3001
-    PRODUCT_SERVICE_URL: http://product-service:3002
-    NOTIFICATION_SERVICE_URL: http://notification-service:3003
+    USER_SERVICE_URL: 'http://{{ include "nestjs-microservices.component" (dict "root" . "name" "user-service") }}:3001'
+    PRODUCT_SERVICE_URL: 'http://{{ include "nestjs-microservices.component" (dict "root" . "name" "product-service") }}:3002'
+    NOTIFICATION_SERVICE_URL: 'http://{{ include "nestjs-microservices.component" (dict "root" . "name" "notification-service") }}:3003'
   secretEnv:
     JWT_SECRET: local-dev-jwt-secret
   resources:
@@ -46,6 +51,16 @@ userService:
       POSTGRES_USER: postgres
     secretEnv:
       POSTGRES_PASSWORD: postgres123
+    readinessProbe:
+      exec:
+        command: ["sh", "-c", "pg_isready -U postgres"]
+      initialDelaySeconds: 5
+      periodSeconds: 10
+    livenessProbe:
+      exec:
+        command: ["sh", "-c", "pg_isready -U postgres"]
+      initialDelaySeconds: 30
+      periodSeconds: 15
     volume:
       name: user-db-data
       emptyDir: {}
@@ -68,9 +83,13 @@ productService:
     env:
       MONGO_INITDB_ROOT_USERNAME: mongo
       MONGO_INITDB_DATABASE: productdb
-    limpio: false
     secretEnv:
       MONGO_INITDB_ROOT_PASSWORD: mongo123
+    readinessProbe:
+      exec:
+        command: ["sh", "-c", "mongosh --quiet --eval \"db.adminCommand('ping').ok\" | grep -q 1"]
+      initialDelaySeconds: 10
+      periodSeconds: 10
     volume:
       name: product-db-data
       emptyDir: {}
@@ -100,6 +119,11 @@ notificationService:
       REDIS_USER: default
     secretEnv:
       REDIS_PASSWORD: redis123
+    readinessProbe:
+      exec:
+        command: ["sh", "-c", "redis-cli -a redis123 --no-auth-warning ping | grep -q PONG"]
+      initialDelaySeconds: 5
+      periodSeconds: 10
     volume:
       name: notification-db-data
       emptyDir: {}
