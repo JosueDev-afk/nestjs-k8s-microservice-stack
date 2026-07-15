@@ -110,6 +110,20 @@ spec:
 {{- $promServiceName := include "nestjs-microservices.component" (dict "root" $root "name" "prometheus") -}}
 {{- $defaultDatasource := printf "http://%s:%v" $promServiceName (($monitoring.prometheus.service.port | default 9090)) -}}
 {{- $datasourceUrl := $graf.datasourceUrl | default $defaultDatasource -}}
+{{- $grafSecretName := $graf.existingSecret | default (printf "%s-secret" $grafServiceName) -}}
+{{- if not $graf.existingSecret }}
+---
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: {{ $grafSecretName }}
+  labels:
+    {{- include "nestjs-microservices.componentLabels" (dict "root" $root "component" $componentName) | nindent 4 }}
+data:
+  GF_SECURITY_ADMIN_USER: {{ $graf.adminUser | default "admin" | b64enc | quote }}
+  GF_SECURITY_ADMIN_PASSWORD: {{ required "monitoring.grafana.adminPassword es obligatorio (o define monitoring.grafana.existingSecret)" $graf.adminPassword | b64enc | quote }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -161,11 +175,9 @@ spec:
         - name: grafana
           image: {{ $graf.image | default "grafana/grafana:latest" }}
           imagePullPolicy: IfNotPresent
-          env:
-            - name: GF_SECURITY_ADMIN_USER
-              value: {{ $graf.adminUser | default "admin" | quote }}
-            - name: GF_SECURITY_ADMIN_PASSWORD
-              value: {{ $graf.adminPassword | default "admin123" | quote }}
+          envFrom:
+            - secretRef:
+                name: {{ $grafSecretName }}
           volumeMounts:
             - name: grafana-datasources
               mountPath: /etc/grafana/provisioning/datasources

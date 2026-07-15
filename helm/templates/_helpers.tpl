@@ -52,3 +52,32 @@ app.kubernetes.io/component: {{ .component }}
 {{- define "nestjs-microservices.secretName" -}}
 {{- printf "%s-secret" (include "nestjs-microservices.component" (dict "root" .root "name" .name)) -}}
 {{- end -}}
+
+{{/*
+Nombre efectivo del Secret de un componente: si values.existingSecret está
+definido (p. ej. creado por External Secrets Operator desde AWS Secrets
+Manager / Azure Key Vault), se usa ese; si no, el Secret propio del chart.
+Uso: include "nestjs-microservices.effectiveSecretName" (dict "root" $root "name" $name "values" $values)
+*/}}
+{{- define "nestjs-microservices.effectiveSecretName" -}}
+{{- if .values.existingSecret -}}
+{{- .values.existingSecret -}}
+{{- else -}}
+{{- include "nestjs-microservices.secretName" (dict "root" .root "name" .name) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+securityContext por defecto para los contenedores NestJS (imágenes node:*-alpine,
+uid 1000 = usuario "node"). Sobreescribible por componente vía values.securityContext.
+*/}}
+{{- define "nestjs-microservices.defaultContainerSecurityContext" -}}
+runAsNonRoot: true
+runAsUser: 1000
+runAsGroup: 1000
+allowPrivilegeEscalation: false
+capabilities:
+  drop: ["ALL"]
+seccompProfile:
+  type: RuntimeDefault
+{{- end -}}

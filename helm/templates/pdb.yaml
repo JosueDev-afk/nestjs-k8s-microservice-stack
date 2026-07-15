@@ -1,0 +1,26 @@
+{{- $root := . -}}
+{{- $pdb := .Values.podDisruptionBudget | default dict -}}
+{{- if ne ($pdb.enabled | default true) false }}
+{{- range $component := list
+  (dict "name" "api-gateway" "values" .Values.apiGateway)
+  (dict "name" "user-service" "values" .Values.userService)
+  (dict "name" "product-service" "values" .Values.productService)
+  (dict "name" "notification-service" "values" .Values.notificationService) }}
+{{- $values := $component.values -}}
+{{- /* Solo tiene sentido con >= 2 réplicas: con 1, un PDB minAvailable=1 bloquea el drain de nodos */ -}}
+{{- if and $values (ge (int ($values.replicas | default 1)) 2) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "nestjs-microservices.component" (dict "root" $root "name" $component.name) }}
+  labels:
+    {{- include "nestjs-microservices.componentLabels" (dict "root" $root "component" $component.name) | nindent 4 }}
+spec:
+  minAvailable: {{ $pdb.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" $component.name) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}

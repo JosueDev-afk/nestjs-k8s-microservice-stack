@@ -1,0 +1,144 @@
+{{- $root := . -}}
+{{- $np := .Values.networkPolicies | default dict -}}
+{{- if $np.enabled }}
+{{- /*
+Modelo: default-deny de ingress para todos los pods del release + allowlist
+explícita por componente. Solo se controla Ingress (el egress queda abierto
+para no romper DNS ni salidas a servicios gestionados externos, p. ej. RDS).
+Nota: el enforcement depende del CNI (kindnet NO aplica NetworkPolicies;
+Calico/Cilium/VPC-CNI/Azure CNI sí).
+*/ -}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "nestjs-microservices.fullname" $root }}-default-deny-ingress
+  labels:
+    {{- include "nestjs-microservices.labels" $root | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $root.Release.Name }}
+  policyTypes: ["Ingress"]
+---
+{{- /* api-gateway: punto de entrada — admite tráfico de cualquier origen (ingress controller vive en otro namespace) */}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "nestjs-microservices.component" (dict "root" $root "name" "api-gateway") }}-allow-ingress
+  labels:
+    {{- include "nestjs-microservices.componentLabels" (dict "root" $root "component" "api-gateway") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" "api-gateway") | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: {{ ($root.Values.apiGateway).service.port | default 3000 }}
+          protocol: TCP
+{{- /* Servicios backend: solo api-gateway y prometheus (scrape /metrics) */}}
+{{- range $svc := list
+  (dict "name" "user-service" "values" $root.Values.userService)
+  (dict "name" "product-service" "values" $root.Values.productService)
+  (dict "name" "notification-service" "values" $root.Values.notificationService) }}
+{{- if $svc.values }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "nestjs-microservices.component" (dict "root" $root "name" $svc.name) }}-allow
+  labels:
+    {{- include "nestjs-microservices.componentLabels" (dict "root" $root "component" $svc.name) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" $svc.name) | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" "api-gateway") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" "prometheus") | nindent 14 }}
+      ports:
+        - port: {{ $svc.values.service.port }}
+          protocol: TCP
+{{- end }}
+{{- end }}
+{{- /* Datastores in-cluster: solo el microservicio propietario (database-per-service) */}}
+{{- range $db := list
+  (dict "name" "postgres" "values" $root.Values.postgres "owner" "user-service" "port" 5432)
+  (dict "name" "mongodb" "values" $root.Values.mongodb "owner" "product-service" "port" 27017)
+  (dict "name" "redis" "values" $root.Values.redis "owner" "notification-service" "port" 6379) }}
+{{- if and $db.values $db.values.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "nestjs-microservices.component" (dict "root" $root "name" $db.name) }}-allow-owner
+  labels:
+    {{- include "nestjs-microservices.componentLabels" (dict "root" $root "component" $db.name) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" $db.name) | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" $db.owner) | nindent 14 }}
+      ports:
+        - port: {{ $db.port }}
+          protocol: TCP
+{{- end }}
+{{- end }}
+{{- $monitoring := $root.Values.monitoring | default dict }}
+{{- if $monitoring.enabled }}
+{{- if ($monitoring.prometheus).enabled }}
+---
+{{- /* prometheus: consultado por grafana */}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "nestjs-microservices.component" (dict "root" $root "name" "prometheus") }}-allow
+  labels:
+    {{- include "nestjs-microservices.componentLabels" (dict "root" $root "component" "prometheus") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" "prometheus") | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" "grafana") | nindent 14 }}
+      ports:
+        - port: {{ ($monitoring.prometheus).service.port | default 9090 }}
+          protocol: TCP
+{{- end }}
+{{- if ($monitoring.grafana).enabled }}
+---
+{{- /* grafana: UI — accesible desde cualquier origen (ingress/port-forward) */}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "nestjs-microservices.component" (dict "root" $root "name" "grafana") }}-allow-ui
+  labels:
+    {{- include "nestjs-microservices.componentLabels" (dict "root" $root "component" "grafana") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "nestjs-microservices.componentSelectorLabels" (dict "root" $root "component" "grafana") | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: {{ ($monitoring.grafana).service.port | default 3000 }}
+          protocol: TCP
+{{- end }}
+{{- end }}
+{{- end }}

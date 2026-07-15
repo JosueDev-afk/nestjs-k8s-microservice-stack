@@ -317,3 +317,32 @@ El script construye todas las imágenes Docker, crea el clúster Kind (si no exi
 - Variables de entorno: verifica `.env` y las requeridas por cada servicio.
 - Logs: usa `docker compose logs -f` o los logs del orquestador.
 - Conectividad: confirma acceso a DBs/colas y permisos de red.
+---
+
+## Seguridad y perfil de producción
+
+> **⚠️ Rotación de credenciales:** versiones anteriores de este repositorio incluían credenciales en texto plano en `helm/values*.yaml` (`postgres123`, `mongo123`, `redis123`, `admin123` y los `JWT_SECRET`). Aunque ya fueron retiradas del chart, permanecen en el historial de git: **deben considerarse comprometidas y rotarse** en cualquier entorno donde se hayan usado.
+
+### Gestión de secretos
+
+- El chart ya no acepta credenciales reales en values. Cada componente soporta:
+  - `secretEnv`: solo para overlays locales (`values.dev.yaml`, clúster kind).
+  - `existingSecret`: nombre de un Secret preexistente, creado por **External Secrets Operator** desde AWS Secrets Manager / Azure Key Vault (patrón usado por `values.prod.yaml`).
+- Grafana exige `monitoring.grafana.adminPassword` o `existingSecret` (falla en render si faltan ambos: fail-fast intencional).
+
+### Endurecimiento incluido
+
+- **Probes**: liveness/readiness `httpGet /health` en los 4 servicios NestJS (personalizables vía `<componente>.probes`); probes `exec` en los datastores dev (`pg_isready`, ping de Mongo/Redis).
+- **NetworkPolicies** (`networkPolicies.enabled`, por defecto `true`): default-deny de ingress + allowlist gateway→servicios y servicio→su datastore (database-per-service). Requiere CNI con enforcement (Calico/Cilium/VPC CNI/Azure CNI); kindnet las ignora.
+- **securityContext**: contenedores NestJS corren como `runAsNonRoot` (uid 1000), sin capabilities y sin escalada de privilegios.
+- **PodDisruptionBudgets** para todo servicio con `replicas >= 2`.
+- **resources** (requests/limits) definidos para todos los servicios y datastores.
+
+### Perfil de producción (AWS — Fase 1)
+
+`values.prod.yaml` asume la topología del repositorio de infraestructura (`nestjs-k8s-infrastructure`):
+
+- `postgres/mongodb/redis.enabled: false` — los datos viven en servicios gestionados: **RDS PostgreSQL** (user-service), **DocumentDB** (product-service) y **ElastiCache Redis** (notification-service), siempre con TLS.
+- Los endpoints se inyectan vía `env` (outputs de Terraform) y las credenciales vía `existingSecret` (External Secrets Operator).
+- La observabilidad de producción (kube-prometheus-stack, Loki, Tempo, OTel Collector) la despliega la capa `platform` del repo de IaC; el stack Prometheus/Grafana de este chart es solo para dev (`monitoring.enabled: false` en prod).
+- Ingress vía AWS Load Balancer Controller (ALB + certificado ACM).

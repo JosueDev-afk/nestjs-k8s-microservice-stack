@@ -3,7 +3,7 @@
 {{- if and $values $values.enabled }}
 {{- $name := "redis" -}}
 {{- $hasEnv := and $values.env (gt (len $values.env) 0) -}}
-{{- $hasSecret := and $values.secretEnv (gt (len $values.secretEnv) 0) -}}
+{{- $hasSecret := or $values.existingSecret (and $values.secretEnv (gt (len $values.secretEnv) 0)) -}}
 ---
 apiVersion: v1
 kind: Service
@@ -41,12 +41,29 @@ spec:
           image: {{ $values.image | default "redis:7-alpine" }}
           ports:
             - containerPort: 6379
+          {{- /* La password se inyecta como $(REDIS_PASSWORD) desde el Secret para no
+               exponerla en el spec del pod (kubectl describe). El Secret (propio o
+               existingSecret) debe contener la clave REDIS_PASSWORD. */}}
           command:
-            - redis-server
-            - "--requirepass"
-            - {{ $values.secretEnv.REDIS_PASSWORD | default "redis123" | quote }}
-            - "--appendonly"
-            - "yes"
+            - sh
+            - -c
+            - exec redis-server --requirepass "$REDIS_PASSWORD" --appendonly yes
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml ($values.resources | default (dict "requests" (dict "cpu" "100m" "memory" "128Mi") "limits" (dict "cpu" "500m" "memory" "512Mi"))) | nindent 12 }}
           volumeMounts:
             - name: data
               mountPath: /data
@@ -58,7 +75,7 @@ spec:
             {{- end }}
             {{- if $hasSecret }}
             - secretRef:
-                name: {{ include "nestjs-microservices.secretName" (dict "root" $root "name" $name) }}
+                name: {{ include "nestjs-microservices.effectiveSecretName" (dict "root" $root "name" $name "values" $values) }}
             {{- end }}
           {{- end }}
       volumes:

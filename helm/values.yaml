@@ -1,8 +1,28 @@
+# SEGURIDAD: este archivo NO debe contener credenciales reales.
+# Cada componente acepta:
+#   secretEnv:       pares clave/valor que el chart materializa en un Secret
+#                    (solo para overlays locales tipo values.dev.yaml)
+#   existingSecret:  nombre de un Secret preexistente (p. ej. creado por
+#                    External Secrets Operator desde AWS Secrets Manager /
+#                    Azure Key Vault). Si se define, el chart no crea Secret
+#                    y monta este via envFrom. Recomendado para prod.
+# Sin uno de los dos, los datastores no arrancan (falta la password): es
+# intencional (fail-fast), no un default inseguro.
+
 global:
   imagePullSecrets: []
   nodeSelector: {}
   tolerations: []
   affinity: {}
+
+networkPolicies:
+  # Requiere un CNI que las aplique (Calico/Cilium/VPC CNI/Azure CNI).
+  # kindnet (kind) las ignora: inofensivo en dev, enforcement real en cloud.
+  enabled: true
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
 
 apiGateway:
   image: registry/api-gateway:v1
@@ -11,11 +31,12 @@ apiGateway:
     type: ClusterIP
     port: 3000
   env:
-    USER_SERVICE_URL: http://user-service:3001
-    PRODUCT_SERVICE_URL: http://product-service:3002
-    NOTIFICATION_SERVICE_URL: http://notification-service:3003
-  secretEnv:
-    JWT_SECRET: your-super-secret-jwt-key
+    # Los env pasan por tpl: se resuelven a los nombres reales de los Services
+    USER_SERVICE_URL: 'http://{{ include "nestjs-microservices.component" (dict "root" . "name" "user-service") }}:3001'
+    PRODUCT_SERVICE_URL: 'http://{{ include "nestjs-microservices.component" (dict "root" . "name" "product-service") }}:3002'
+    NOTIFICATION_SERVICE_URL: 'http://{{ include "nestjs-microservices.component" (dict "root" . "name" "notification-service") }}:3003'
+  secretEnv: {}
+  existingSecret: ""
   resources:
     limits:
       cpu: 500m
@@ -26,36 +47,61 @@ apiGateway:
 
 userService:
   image: registry/user-service:v1
+  replicas: 2
   service:
     port: 3001
   env:
-    DATABASE_HOST: postgres
+    DATABASE_HOST: '{{ include "nestjs-microservices.component" (dict "root" . "name" "postgres") }}'
     DATABASE_PORT: "5432"
     DATABASE_NAME: userdb
     DATABASE_USER: postgres
-  secretEnv:
-    DATABASE_PASSWORD: postgres123
-    JWT_SECRET: your-super-secret-jwt-key
+  secretEnv: {}
+  existingSecret: ""
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 250m
+      memory: 256Mi
 
 productService:
   image: registry/product-service:v1
+  replicas: 2
   service:
     port: 3002
   env: {}
-  secretEnv:
-    MONGODB_URI: mongodb://mongo:mongo123@mongodb:27017/productdb?authSource=admin
+  secretEnv: {}
+  existingSecret: ""
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 250m
+      memory: 256Mi
 
 notificationService:
   image: registry/notification-service:v1
+  replicas: 2
   service:
     port: 3003
   env:
-    REDIS_HOST: redis
+    REDIS_HOST: '{{ include "nestjs-microservices.component" (dict "root" . "name" "redis") }}'
     REDIS_PORT: "6379"
-  secretEnv:
-    REDIS_PASSWORD: redis123
-    JWT_SECRET: your-super-secret-jwt-key
+  secretEnv: {}
+  existingSecret: ""
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 250m
+      memory: 256Mi
 
+# Datastores in-cluster: SOLO para dev/test. En prod se deshabilitan y los
+# servicios apuntan a instancias gestionadas (RDS/DocumentDB/ElastiCache o
+# equivalentes Azure) vía env + existingSecret.
 postgres:
   enabled: true
   image: postgres:15
@@ -63,8 +109,8 @@ postgres:
   env:
     POSTGRES_DB: userdb
     POSTGRES_USER: postgres
-  secretEnv:
-    POSTGRES_PASSWORD: postgres123
+  secretEnv: {}
+  existingSecret: ""
 
 mongodb:
   enabled: true
@@ -73,16 +119,16 @@ mongodb:
   env:
     MONGO_INITDB_ROOT_USERNAME: mongo
     MONGO_INITDB_DATABASE: productdb
-  secretEnv:
-    MONGO_INITDB_ROOT_PASSWORD: mongo123
+  secretEnv: {}
+  existingSecret: ""
 
 redis:
   enabled: true
   image: redis:7-alpine
   env:
     REDIS_USER: default
-  secretEnv:
-    REDIS_PASSWORD: redis123
+  secretEnv: {}
+  existingSecret: ""
   storage: 2Gi
 
 monitoring:
@@ -104,7 +150,10 @@ monitoring:
       type: ClusterIP
       port: 3000
     adminUser: admin
-    adminPassword: admin123
+    # Obligatorio definir adminPassword (overlay/--set) o existingSecret con
+    # claves GF_SECURITY_ADMIN_USER / GF_SECURITY_ADMIN_PASSWORD.
+    adminPassword: ""
+    existingSecret: ""
     datasourceUrl: ""
     dashboards:
       microservices-overview: |
@@ -194,7 +243,7 @@ monitoring:
               "targets": [
                 {
                   "expr": "avg by (service) (process_resident_memory_bytes{service=~\"$service\"})",
-                  "legendFormat": "{{ '{{' }}service{{ '}}' }}",
+                  "legendFormat": "{{ "{{" }}service{{ "}}" }}",
                   "refId": "A"
                 }
               ],
@@ -229,7 +278,7 @@ monitoring:
               "targets": [
                 {
                   "expr": "avg by (service) (nodejs_eventloop_lag_seconds{service=~\"$service\"})",
-                  "legendFormat": "{{ '{{' }}service{{ '}}' }}",
+                  "legendFormat": "{{ "{{" }}service{{ "}}" }}",
                   "refId": "A"
                 }
               ],
@@ -264,7 +313,7 @@ monitoring:
               "targets": [
                 {
                   "expr": "sum by (service) (rate(process_cpu_seconds_total{service=~\"$service\"}[5m]))",
-                  "legendFormat": "{{ '{{' }}service{{ '}}' }}",
+                  "legendFormat": "{{ "{{" }}service{{ "}}" }}",
                   "refId": "A"
                 }
               ],
