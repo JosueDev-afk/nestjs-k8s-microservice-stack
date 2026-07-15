@@ -31,6 +31,7 @@ apiGateway:
 
 userService:
   image: user-service:dev
+  replicas: 1 # con localDb (sidecar emptyDir) NUNCA escalar: cada réplica tendría su propia DB
   service:
     port: 3001
   env:
@@ -70,6 +71,7 @@ userService:
 
 productService:
   image: product-service:dev
+  replicas: 1 # ver nota en userService
   service:
     port: 3002
   env: {}
@@ -99,6 +101,7 @@ productService:
 
 notificationService:
   image: notification-service:dev
+  replicas: 1 # ver nota en userService
   service:
     port: 3003
   env:
