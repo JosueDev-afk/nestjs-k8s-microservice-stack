@@ -1,0 +1,45 @@
+# Promoción dev -> prod: copia los tags de imagen ya desplegados/probados en
+# aws-dev hacia aws-prod y abre un PR en el repo gitops.
+# EL MERGE DE ESE PR ES EL DEPLOY A PROD (ArgoCD sincroniza main).
+name: promote-to-prod
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GITOPS_REPO: JosueDev-afk/nestjs-k8s-gitops
+
+jobs:
+  open-promotion-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout gitops repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GITOPS_REPO }}
+          token: ${{ secrets.GITOPS_PUSH_TOKEN }}
+      - name: Copiar tags dev -> prod y abrir PR
+        env:
+          GH_TOKEN: ${{ secrets.GITOPS_PUSH_TOKEN }}
+        run: |
+          DEV=values/aws-dev/microservices.yaml
+          PROD=values/aws-prod/microservices.yaml
+          for key in apiGateway userService productService notificationService; do
+            IMG=$(yq ".${key}.image" "$DEV")
+            yq -i ".${key}.image = \"$IMG\"" "$PROD"
+          done
+          TAG=$(yq '.apiGateway.image' "$DEV" | awk -F: '{print $NF}')
+          BRANCH="promote/${TAG}-$(date +%s)"
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add "$PROD"
+          git commit -m "promote(aws-prod): imágenes $TAG (desde aws-dev)"
+          git push -u origin "$BRANCH"
+          gh pr create --repo "$GITOPS_REPO" \
+            --title "Promote a prod: $TAG" \
+            --body "Promoción de las imágenes verificadas en aws-dev. **El merge de este PR despliega a producción** (ArgoCD sincroniza main). Rollback: git revert." \
+            --base main --head "$BRANCH"

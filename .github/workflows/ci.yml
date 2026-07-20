@@ -1,0 +1,106 @@
+# CI (GitOps):
+#   PR      -> lint + test + build + helm lint
+#   main    -> build de imágenes -> push a ECR (OIDC, sin access keys)
+#              -> bump de tags en nestjs-k8s-gitops/values/aws-dev (ArgoCD despliega)
+#
+# Configuración requerida (una vez):
+#   - Variable de Actions ECR_REGISTRY  = <account>.dkr.ecr.us-east-1.amazonaws.com
+#       (terraform -chdir=live/aws/shared/ecr-ci output -raw registry_url)
+#   - Secret   AWS_CI_ROLE_ARN          = rol OIDC de CI
+#       (terraform -chdir=live/aws/shared/ecr-ci output -raw ci_role_arn)
+#   - Secret   GITOPS_PUSH_TOKEN        = fine-grained PAT con contents:write
+#       SOLO sobre JosueDev-afk/nestjs-k8s-gitops
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write # OIDC hacia AWS
+
+env:
+  AWS_REGION: us-east-1
+  GITOPS_REPO: JosueDev-afk/nestjs-k8s-gitops
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [api-gateway, user-service, product-service, notification-service]
+    defaults:
+      run:
+        working-directory: microservices/${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: microservices/${{ matrix.service }}/package-lock.json
+      - run: npm ci
+      - run: npm run lint --if-present
+      - run: npm run test --if-present -- --passWithNoTests
+      - run: npm run build
+
+  helm-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint helm/ --set monitoring.grafana.adminPassword=ci-lint-only
+      - run: helm template ci helm/ -f helm/values.prod.yaml > /dev/null
+
+  build-push:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, helm-lint]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [api-gateway, user-service, product-service, notification-service]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build & push
+        run: |
+          IMAGE="${{ vars.ECR_REGISTRY }}/${{ matrix.service }}:sha-${GITHUB_SHA::7}"
+          docker build -t "$IMAGE" "microservices/${{ matrix.service }}"
+          docker push "$IMAGE"
+
+  bump-gitops-dev:
+    needs: build-push
+    runs-on: ubuntu-latest
+    # Serializa bumps concurrentes para no perder commits en el repo gitops
+    concurrency:
+      group: gitops-dev-bump
+      cancel-in-progress: false
+    steps:
+      - name: Checkout gitops repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GITOPS_REPO }}
+          token: ${{ secrets.GITOPS_PUSH_TOKEN }}
+      - name: Bump image tags (aws-dev)
+        run: |
+          TAG="sha-${GITHUB_SHA::7}"
+          REG="${{ vars.ECR_REGISTRY }}"
+          FILE=values/aws-dev/microservices.yaml
+          yq -i "
+            .apiGateway.image            = \"$REG/api-gateway:$TAG\" |
+            .userService.image           = \"$REG/user-service:$TAG\" |
+            .productService.image        = \"$REG/product-service:$TAG\" |
+            .notificationService.image   = \"$REG/notification-service:$TAG\"
+          " "$FILE"
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add "$FILE"
+          git commit -m "deploy(aws-dev): ${{ github.repository }}@${GITHUB_SHA::7}" \
+            -m "https://github.com/${{ github.repository }}/commit/${GITHUB_SHA}"
+          git push

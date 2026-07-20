@@ -346,3 +346,26 @@ El script construye todas las imágenes Docker, crea el clúster Kind (si no exi
 - Los endpoints se inyectan vía `env` (outputs de Terraform) y las credenciales vía `existingSecret` (External Secrets Operator).
 - La observabilidad de producción (kube-prometheus-stack, Loki, Tempo, OTel Collector) la despliega la capa `platform` del repo de IaC; el stack Prometheus/Grafana de este chart es solo para dev (`monitoring.enabled: false` en prod).
 - Ingress vía AWS Load Balancer Controller (ALB + certificado ACM).
+
+---
+
+## Despliegue continuo (GitOps con ArgoCD)
+
+El despliegue ya no es push-based: **nadie ejecuta `helm upgrade` contra los clústeres**.
+
+```
+push a main ──▶ CI: test + build ──▶ imágenes a ECR (OIDC, tags sha-* inmutables)
+                                        │
+                                        ▼
+                     bump de tags en nestjs-k8s-gitops (values/aws-dev)
+                                        │
+                                        ▼
+                     ArgoCD (en el clúster) sincroniza ──▶ deploy a dev
+
+Promoción a prod: workflow "promote-to-prod" ──▶ PR en el repo gitops
+                  (el merge del PR ES el deploy; rollback = git revert)
+```
+
+- **Repos**: [nestjs-k8s-gitops](https://github.com/JosueDev-afk/nestjs-k8s-gitops) (qué corre por entorno) · [nestjs-k8s-infrastructure](https://github.com/JosueDev-afk/nestjs-k8s-infrastructure) (clústeres, datos, bootstrap de ArgoCD).
+- **Configuración de Actions** (una vez): variable `ECR_REGISTRY`, secrets `AWS_CI_ROLE_ARN` (outputs de `live/aws/shared/ecr-ci`) y `GITOPS_PUSH_TOKEN` (fine-grained PAT con `contents:write` solo sobre el repo gitops).
+- El flujo dev local con kind (`scripts/setup-kind.sh` + `values.dev.yaml`) no cambia: GitOps aplica a los entornos AWS.
