@@ -42,7 +42,16 @@ jobs:
           cache: npm
           cache-dependency-path: microservices/${{ matrix.service }}/package-lock.json
       - run: npm ci
-      - run: npm run lint --if-present
+      # Lint solo si el servicio tiene su propio flat config. Hoy ninguno lo
+      # trae (ni las devDeps de typescript-eslint), así que sin este guard
+      # ESLint sube a la raíz, carga su config y falla por @eslint/js ausente.
+      - name: Lint
+        run: |
+          if ls eslint.config.* >/dev/null 2>&1; then
+            npm run lint
+          else
+            echo "::notice::${{ matrix.service }} sin eslint.config propio — lint omitido."
+          fi
       - run: npm run test --if-present -- --passWithNoTests
       - run: npm run build
 
