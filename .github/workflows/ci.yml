@@ -1,21 +1,25 @@
 # CI (GitOps):
-#   PR      -> lint + test + build + helm lint
-#   main    -> build de imágenes -> push a ECR (OIDC, sin access keys)
-#              -> bump de tags en nestjs-k8s-gitops/values/aws-dev (ArgoCD despliega)
+#   PR                -> lint + test + build + helm lint
+#   push a main       -> build -> push a ECR (OIDC) -> bump aws-dev (AWS real)
+#   run manual (dispatch) -> build -> push al registry de floci -> bump aws-dev
+#                            apuntando a localhost:5100 (lo que k3s usa para pull)
 #
 # Configuración requerida (una vez):
-#   - Variable de Actions ECR_REGISTRY  = <account>.dkr.ecr.us-east-1.amazonaws.com
-#       (terraform -chdir=live/aws/shared/ecr-ci output -raw registry_url)
-#   - Secret   AWS_CI_ROLE_ARN          = rol OIDC de CI
-#       (terraform -chdir=live/aws/shared/ecr-ci output -raw ci_role_arn)
-#   - Secret   GITOPS_PUSH_TOKEN        = fine-grained PAT con contents:write
-#       SOLO sobre JosueDev-afk/nestjs-k8s-gitops
+#   AWS real:
+#   - Variable ECR_REGISTRY   = <account>.dkr.ecr.us-east-1.amazonaws.com
+#   - Secret   AWS_CI_ROLE_ARN = rol OIDC de CI
+#   floci (opcional; hay defaults):
+#   - Variable FLOCI_PUSH_REGISTRY = floci-...sslip.io:5100  (donde empuja el runner)
+#   - Variable FLOCI_PULL_REGISTRY = localhost:5100          (host con el que k3s hace pull)
+#   Común:
+#   - Secret   GITOPS_PUSH_TOKEN = fine-grained PAT con contents:write SOLO sobre el repo gitops
 name: ci
 
 on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch: # despliegue manual a floci (emulador en VPS)
 
 permissions:
   contents: read
@@ -24,6 +28,9 @@ permissions:
 env:
   AWS_REGION: us-east-1
   GITOPS_REPO: JosueDev-afk/nestjs-k8s-gitops
+  # Defaults de floci (sobreescribibles con variables de Actions del mismo nombre)
+  FLOCI_PUSH_REGISTRY: ${{ vars.FLOCI_PUSH_REGISTRY || 'floci-floci-bovybt-755121-76-13-24-93.sslip.io:5100' }}
+  FLOCI_PULL_REGISTRY: ${{ vars.FLOCI_PULL_REGISTRY || 'localhost:5100' }}
 
 jobs:
   test:
@@ -63,8 +70,12 @@ jobs:
       - run: helm lint helm/ --set monitoring.grafana.adminPassword=ci-lint-only
       - run: helm template ci helm/ -f helm/values.prod.yaml > /dev/null
 
+  # ---------- AWS real (automático en push a main) ----------
+  # Solo si AWS está configurado (variable ECR_REGISTRY presente). Sin AWS real
+  # este job se salta, así el push a main no falla por credenciales ausentes;
+  # para floci se usa el modo manual (workflow_dispatch) de más abajo.
   build-push:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ECR_REGISTRY != ''
     needs: [test, helm-lint]
     runs-on: ubuntu-latest
     strategy:
@@ -112,4 +123,60 @@ jobs:
           git add "$FILE"
           git commit -m "deploy(aws-dev): ${{ github.repository }}@${GITHUB_SHA::7}" \
             -m "https://github.com/${{ github.repository }}/commit/${GITHUB_SHA}"
+          git push
+
+  # ---------- floci (manual: run workflow) ----------
+  # Empuja al registry de floci por su puerto público (5100, HTTP → registry
+  # inseguro) y bumpea el gitops con el host de PULL (localhost:5100), que es
+  # como floci tiene configurado el nodo k3s para descargar imágenes. El repo
+  # de floci es el mismo store: lo empujado por el host público se descarga por
+  # localhost. floci no valida credenciales (registry anónimo).
+  build-push-floci:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [test, helm-lint]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [api-gateway, user-service, product-service, notification-service]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Registry inseguro (floci es HTTP)
+        run: |
+          echo "{\"insecure-registries\":[\"${FLOCI_PUSH_REGISTRY}\"]}" | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+      - name: Build & push a floci
+        run: |
+          IMAGE="${FLOCI_PUSH_REGISTRY}/${{ matrix.service }}:sha-${GITHUB_SHA::7}"
+          docker build -t "$IMAGE" "microservices/${{ matrix.service }}"
+          docker push "$IMAGE"
+
+  bump-gitops-floci:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build-push-floci
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gitops-floci-bump
+      cancel-in-progress: false
+    steps:
+      - name: Checkout gitops repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GITOPS_REPO }}
+          token: ${{ secrets.GITOPS_PUSH_TOKEN }}
+      - name: Bump image tags (host de pull de floci)
+        run: |
+          TAG="sha-${GITHUB_SHA::7}"
+          REG="${FLOCI_PULL_REGISTRY}"
+          FILE=values/aws-dev/microservices.yaml
+          yq -i "
+            .apiGateway.image            = \"$REG/api-gateway:$TAG\" |
+            .userService.image           = \"$REG/user-service:$TAG\" |
+            .productService.image        = \"$REG/product-service:$TAG\" |
+            .notificationService.image   = \"$REG/notification-service:$TAG\"
+          " "$FILE"
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add "$FILE"
+          git commit -m "deploy(floci): ${{ github.repository }}@${GITHUB_SHA::7}" \
+            -m "imágenes en el registry de floci (pull vía $REG)"
           git push
