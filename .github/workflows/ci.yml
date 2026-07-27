@@ -42,10 +42,10 @@ jobs:
       run:
         working-directory: microservices/${{ matrix.service }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: microservices/${{ matrix.service }}/package-lock.json
       - run: npm ci
@@ -65,8 +65,8 @@ jobs:
   helm-lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@v5
+      - uses: azure/setup-helm@v5
       - run: helm lint helm/ --set monitoring.grafana.adminPassword=ci-lint-only
       - run: helm template ci helm/ -f helm/values.prod.yaml > /dev/null
 
@@ -82,8 +82,8 @@ jobs:
       matrix:
         service: [api-gateway, user-service, product-service, notification-service]
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@v5
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -103,7 +103,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout gitops repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: ${{ env.GITOPS_REPO }}
           token: ${{ secrets.GITOPS_PUSH_TOKEN }}
@@ -136,10 +136,14 @@ jobs:
     needs: [test, helm-lint]
     runs-on: ubuntu-latest
     strategy:
+      # La VPS de floci da ~14 MB/s: 4 pushes concurrentes (~500 MB) la saturan
+      # y el handshake `GET /v2/` de algún job expira. De dos en dos aguanta.
+      max-parallel: 2
+      fail-fast: false
       matrix:
         service: [api-gateway, user-service, product-service, notification-service]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Registry inseguro (floci es HTTP)
         run: |
           echo "{\"insecure-registries\":[\"${FLOCI_PUSH_REGISTRY}\"]}" | sudo tee /etc/docker/daemon.json
@@ -148,7 +152,15 @@ jobs:
         run: |
           IMAGE="${FLOCI_PUSH_REGISTRY}/${{ matrix.service }}:sha-${GITHUB_SHA::7}"
           docker build -t "$IMAGE" "microservices/${{ matrix.service }}"
-          docker push "$IMAGE"
+          # El registry de floci es una VPS modesta: reintentar en vez de tumbar
+          # el run entero por un pico de carga puntual.
+          for i in 1 2 3; do
+            docker push "$IMAGE" && exit 0
+            echo "::warning::push $i/3 falló; reintento en $((i * 20))s"
+            sleep $((i * 20))
+          done
+          echo "::error::push a floci falló tras 3 intentos"
+          exit 1
 
   bump-gitops-floci:
     if: github.event_name == 'workflow_dispatch'
@@ -159,7 +171,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout gitops repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: ${{ env.GITOPS_REPO }}
           token: ${{ secrets.GITOPS_PUSH_TOKEN }}
